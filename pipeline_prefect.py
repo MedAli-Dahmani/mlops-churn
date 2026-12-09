@@ -1,3 +1,5 @@
+import shlex
+import os
 import argparse
 import subprocess  # nosec B404
 import shutil
@@ -88,7 +90,9 @@ def predict_examples(model, x_test):
 
 
 @flow(name="code", log_prints=True)
-def code_flow():
+def code_flow(sync_repository=True):
+    if sync_repository:
+        update_project()
     install_dependencies()
     format_code()
     check_quality()
@@ -110,14 +114,38 @@ def evaluate_flow():
     evaluate(model, x_test, y_test)
 
 
+@task
+def update_project():
+    git = shutil.which("git")
+    if git is None:
+        raise RuntimeError("Git est introuvable dans Ubuntu.")
+
+    key = Path.home() / ".ssh" / "mlops_churn_prefect"
+    ssh_command = (
+        f"ssh -i {shlex.quote(str(key))} -o IdentitiesOnly=yes -o BatchMode=yes"
+    )
+
+    result = subprocess.run(  # nosec B603
+        [git, "pull", "--ff-only", "prefect-read", "main"],
+        cwd=PROJECT_DIR,
+        env={**os.environ, "GIT_SSH_COMMAND": ssh_command, "GIT_TERMINAL_PROMPT": "0"},
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    print(result.stdout.strip())
+
+
 @flow(name="all", log_prints=True)
 def all_flow():
-    code_flow()
+    update_project()
+    code_flow(sync_repository=False)
     x_train, x_test, y_train, y_test = prepare()
     model = train(x_train, y_train)
     save(model)
     evaluate(model, x_test, y_test)
     predict_examples(model, x_test)
+
 
 @task
 def predict_batch():
@@ -137,7 +165,9 @@ def predict_batch():
     gender = features["Gender"].astype(str).str.strip().str.lower()
     features["Gender"] = gender.map({"female": 0, "male": 1, "0": 0, "1": 1})
     if features.isna().any().any():
-        raise ValueError("Le fichier contient des données manquantes ou un Gender invalide.")
+        raise ValueError(
+            "Le fichier contient des données manquantes ou un Gender invalide."
+        )
 
     predictions = predict(scaler.transform(features))
     result = pd.DataFrame({"Prediction": predictions})
@@ -152,21 +182,24 @@ def predict_batch():
 def predict_flow():
     predict_batch()
 
+
 def main():
     flows = {
         "code": code_flow,
         "train": train_flow,
         "entrainement": train_flow,
         "evaluate": evaluate_flow,
-	"install": install_flow,
-	"clean": clean_flow,
-	"predict": predict_flow,
+        "install": install_flow,
+        "clean": clean_flow,
+        "predict": predict_flow,
         "all": all_flow,
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flow", choices=flows, required=True)
     args = parser.parse_args()
     flows[args.flow]()
+
+
 @task
 def clean_cache():
     for name in ("__pycache__", ".pytest_cache"):
@@ -183,6 +216,7 @@ def install_flow():
 @flow(name="clean", log_prints=True)
 def clean_flow():
     clean_cache()
+
 
 if __name__ == "__main__":
     main()
