@@ -9,7 +9,13 @@ from pathlib import Path
 from prefect import flow, task
 
 PROJECT_DIR = Path(__file__).resolve().parent
-SOURCE_FILES = ("model_pipeline.py", "main.py", "pipeline_prefect.py")
+SOURCE_FILES = (
+    "model_pipeline.py",
+    "main.py",
+    "pipeline_prefect.py",
+    "app.py",
+    "streamlit_app.py",
+)
 
 
 def run_module(module, *args):
@@ -55,10 +61,10 @@ def prepare():
 
 
 @task
-def train(x_train, y_train):
-    from model_pipeline import train_model
+def train(x_train, y_train, n_estimators=100):
+    from model_pipeline import train_with_mlflow
 
-    return train_model(x_train, y_train)
+    return train_with_mlflow(x_train, y_train, n_estimators=n_estimators)
 
 
 @task
@@ -76,10 +82,13 @@ def load():
 
 
 @task
-def evaluate(model, x_test, y_test):
-    from model_pipeline import evaluate_model
+def evaluate(model, x_test, y_test, run_id=None):
+    from model_pipeline import evaluate_model, evaluate_with_mlflow
 
-    return evaluate_model(model, x_test, y_test)
+    if run_id is None:
+        return evaluate_model(model, x_test, y_test)
+
+    return evaluate_with_mlflow(model, x_test, y_test, run_id)
 
 
 @task
@@ -101,10 +110,11 @@ def code_flow(sync_repository=True):
 
 
 @flow(name="train", log_prints=True)
-def train_flow():
-    x_train, _, y_train, _ = prepare()
-    model = train(x_train, y_train)
+def train_flow(n_estimators=100):
+    x_train, x_test, y_train, y_test = prepare()
+    model, run_id = train(x_train, y_train, n_estimators=n_estimators)
     save(model)
+    evaluate(model, x_test, y_test, run_id=run_id)
 
 
 @flow(name="evaluate", log_prints=True)
@@ -141,9 +151,9 @@ def all_flow():
     update_project()
     code_flow(sync_repository=False)
     x_train, x_test, y_train, y_test = prepare()
-    model = train(x_train, y_train)
+    model, run_id = train(x_train, y_train)
     save(model)
-    evaluate(model, x_test, y_test)
+    evaluate(model, x_test, y_test, run_id=run_id)
     predict_examples(model, x_test)
 
 
@@ -183,6 +193,52 @@ def predict_flow():
     predict_batch()
 
 
+@task
+def start_api():
+    run_module(
+        "uvicorn",
+        "app:app",
+        "--reload",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8001",
+    )
+
+
+@flow(name="api", log_prints=True)
+def api_flow():
+    start_api()
+
+
+@task
+def start_mlflow():
+    executable = Path(sys.executable).with_name("mlflow")
+    subprocess.run(  # nosec B603
+        [
+            str(executable),
+            "server",
+            "--backend-store-uri",
+            "sqlite:///mlflow.db",
+            "--artifacts-destination",
+            "./mlartifacts",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "5000",
+            "--workers",
+            "1",
+        ],
+        cwd=PROJECT_DIR,
+        check=True,
+    )
+
+
+@flow(name="mlflow", log_prints=True)
+def mlflow_flow():
+    start_mlflow()
+
+
 def main():
     flows = {
         "code": code_flow,
@@ -192,12 +248,18 @@ def main():
         "install": install_flow,
         "clean": clean_flow,
         "predict": predict_flow,
+        "api": api_flow,
+        "mlflow": mlflow_flow,
         "all": all_flow,
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flow", choices=flows, required=True)
+    parser.add_argument("--n-estimators", type=int, default=100)
     args = parser.parse_args()
-    flows[args.flow]()
+    if args.flow in ("train", "entrainement"):
+        train_flow(n_estimators=args.n_estimators)
+    else:
+        flows[args.flow]()
 
 
 @task

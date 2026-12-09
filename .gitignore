@@ -9,3 +9,8 @@ __pycache__/
 ngrok.yml
 ngrok.yaml
 *~
+/mlflow.db*
+/mlruns/
+/mlartifacts/
+/mlflow.log
+/.mlflow.pid
